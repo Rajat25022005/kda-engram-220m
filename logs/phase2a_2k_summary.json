@@ -1,0 +1,22 @@
+{
+  "run_name": "phase2a_2k",
+  "arch": "kda_engram",
+  "seq_len": 2048,
+  "micro_tokens": 16384,
+  "grad_accum": 32,
+  "steps_completed": 4088,
+  "final_step": 4088,
+  "tokens_seen": 2143289344,
+  "steady_tok_per_sec": 66630.4,
+  "final_train_loss": 2.63749,
+  "final_val_loss": 2.67319,
+  "best_val_loss": 2.67319,
+  "peak_vram_gib": 26.08,
+  "param_counts": {
+    "active_params": 225862080,
+    "engram_table_params": 350042112,
+    "total_params": 575904192
+  },
+  "elapsed_min": 600.49,
+  "completed_normally": true
+}
