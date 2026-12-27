@@ -516,6 +516,8 @@ def load_model_and_tokenizer(
 ) -> tuple[StandaloneKDAEngramLM, Tokenizer]:
     tok_dir = Path(tok_dir)
     tok = Tokenizer.from_file(str(tok_dir / "tokenizer.json"))
+    if hasattr(tok, "compile"):
+        tok = tok.compile()
     cmap = np.load(tok_dir / "canonical_map.npy").astype(np.int32)
     cfg = ModelConfig()
     model = StandaloneKDAEngramLM(cfg, cmap)

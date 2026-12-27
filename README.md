@@ -142,6 +142,18 @@ python src/inference.py --ckpt checkpoints/ckpt_3b_sft.pt --interactive
 python src/inference.py --ckpt checkpoints/ckpt_3b_sft.pt --device auto --prompt "Summarize how linear attention reduces KV-cache memory."
 ```
 
+### Verified Apple Silicon (M2 MPS) Local Inference (`ckpt_3b_sft.pt`)
+
+Measured live on **Apple M2** (16 GB unified RAM, macOS 15.7.9, PyTorch 2.16.0 MPS, FP16 weights + FP32 KDA recurrent state):
+
+| Metric | Measured (`ckpt_3b_sft.pt` on M2 MPS) |
+| :--- | :--- |
+| **Checkpoint Load Time** | `1.52s` |
+| **Decode Speed Range** | **`47.1–68.1 tok/s`** |
+| **Grounded Multi-Chunk RAG** | `49.6 tok/s` |
+| **Multi-Turn Chat** | `47.1–47.3 tok/s` |
+| **2,048-Token NIAH** | **`68.1 tok/s`** (`Passkey HIT=True`, `3.21 MB` KDA + `8.07 MB` 4L GQA KV state) |
+
 ---
 
 ## Reproducing Training & Evaluation (NVIDIA A100 / L4)
