@@ -1,189 +1,207 @@
-# `kda-engram-220m`
+# `kda-engram-220m`: Hybrid Kimi Delta Attention (3:1) + DeepSeek Engram Conditional Memory
 
-[![Hugging Face Weights](https://img.shields.io/badge/Hugging%20Face-rajat5039%2Fkda--engram--220m-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/rajat5039/kda-engram-220m)
+[![Hugging Face Model](https://img.shields.io/badge/Hugging%20Face-rajat5039%2Fkda--engram--220m-FFD21E?logo=huggingface&logoColor=black)](https://huggingface.co/rajat5039/kda-engram-220m)
+[![Research Report](https://img.shields.io/badge/Report-Full%20Run%20Log-0969DA)](eval/full_run_report.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](requirements.txt)
-[![PyTorch](https://img.shields.io/badge/PyTorch-BF16%20%2F%20MPS%20%2F%20CPU-EE4C2C?logo=pytorch&logoColor=white)](src/inference.py)
+[![PyTorch](https://img.shields.io/badge/PyTorch-A100%20%7C%20L4%20%7C%20Apple%20MPS-EE4C2C?logo=pytorch&logoColor=white)](src/inference.py)
 
-From-scratch **225.86M Active / 575.90M Total** hybrid linear-attention language model combining **3:1 Kimi Delta Attention (KDA) + Global NoPE GQA** with **DeepSeek Engram** conditional N-gram hash memory, trained end-to-end across **2K → 8K → 16K** contexts on a single A100-40GB + L4-24GB budget.
+> **An open ML systems & architecture research study** investigating whether a **225.86M-active / 575.90M-total** hybrid linear-attention language model — combining **3:1 Kimi Delta Attention (KDA) + Global NoPE GQA** with **DeepSeek Engram** static N-gram hash memory — outperforms a parameter-matched dense Transformer under a single-GPU academic compute budget (**15h A100-40GB pretraining + ~5h L4-24GB post-training**), while preserving exact **16K** retrieval and cutting KV-cache memory by **73.7%**.
 
-- **Pretrained & Post-Trained Weights:** [huggingface.co/rajat5039/kda-engram-220m](https://huggingface.co/rajat5039/kda-engram-220m)
-- **Long-Context Retrieval:** **`27/27` (`100.0%`)** Needle-in-a-Haystack accuracy across `2K`, `8K`, and `16K` at `10%`, `50%`, and `90%` depths.
-- **Inference Memory Savings:** **`73.7%` state/KV-cache RAM reduction** at `16K` context (`67.68 MB` hybrid state vs. `257.0 MB` for a matched 16-layer GQA KV cache), with flat decode throughput (`33.8 → 33.7 tok/s` on NVIDIA L4) and constant `3.4 MB` KDA recurrent state.
-- **Zero-Dependency Local Inference:** `src/inference.py` runs natively on **Apple Silicon (MPS)**, **CUDA**, and **CPU** with no Triton or FlashAttention requirement.
+- **Weights & Model Card:** [huggingface.co/rajat5039/kda-engram-220m](https://huggingface.co/rajat5039/kda-engram-220m) (`model.safetensors` + `variants/ckpt_3c_orpo.safetensors`)
+- **Full Technical Run Log:** [`eval/full_run_report.md`](eval/full_run_report.md)
+- **Phase 4 Quantitative Eval:** [`eval/report.md`](eval/report.md) · [`eval/eval_results.json`](eval/eval_results.json)
+- **Unedited Apple M2 Prompt/Reply Transcripts (2K–11.5K):** [`eval/mac_test_transcript.md`](eval/mac_test_transcript.md)
 
 ---
 
-## Architecture Overview
+## Abstract & Research Questions
 
-`kda-engram-220m` pairs an $O(1)$-state delta-rule linear attention backbone with sparse full attention and static conditional N-gram lookup tables (`src/config.py`, `src/model.py`, `src/engram.py`).
+Standard dense Transformers suffer from $O(L)$ KV-cache memory growth at long contexts and expend dense feed-forward compute memorizing local lexical patterns. Recent architectural lines address these bottlenecks separately: **Kimi Linear / Kimi Delta Attention (KDA)** compresses 75% of attention layers into $O(1)$-state per-channel delta-rule recurrences interleaved 3:1 with NoPE full attention, while **DeepSeek Engram** offloads local N-gram memory into large, constant-time hashed embedding tables decoupled from active FLOPs.
 
-| Component | Specification |
-| :--- | :--- |
-| **Parameter Split** | **`225.86M` active** backbone + **`350.04M` Engram** hash tables (`5,469,408 × 64`) = **`575.90M` total** |
-| **Backbone Geometry** | `16` layers, `d_model = 1024`, `ffn_hidden = 2560` (SwiGLU), `rms_norm_eps = 1e-6`, tied word embeddings |
-| **3:1 Hybrid Attention Layout** | `12` **Kimi Delta Attention (KDA)** layers + `4` **Global NoPE GQA** layers at 1-indexed Layers **4, 8, 12, 16** (0-indexed `3, 7, 11, 15`) |
-| **Head Geometry** | `16` query heads × `64` head dim (`1024`); `4:1` GQA (`4` KV heads) on the 4 global NoPE layers |
-| **KDA Recurrence** | Fused `QKV + f_a + beta + g_a` projection, zero-bleed causal depthwise `Conv1d(k=4)` + SiLU, `fla.ops.kda.chunk_kda` (`safe_gate=True`, `lower_bound=-5.0`, L2 QK norm, per-channel diagonal decay, `state_v_first=True`), sigmoid-gated `FusedRMSNormGated` |
-| **DeepSeek Engram Memory** | Injected before attention at 1-indexed **Layer 2** and **Layer 9** (0-indexed `1, 8`); **16 distinct prime tables** total (per layer: `4×` 2-gram + `4×` 3-gram heads, `head_dim = 64`, `engram_dim = 512`), packed into one contiguous table per layer for a single gather; SplitMix32-style 32-bit hashing, context-aware RMSNorm dot-product sigmoid gate, zero-init zero-bleed causal depthwise `Conv1d(k=4)` + SiLU |
-| **Custom Tokenizer & NFKC Map** | `32,768` custom BPE (`Llama3/Qwen2.5` pre-tokenizer regex + ByteLevel, held-out unigram entropy `7.4719`), `10` reserved special tokens (`<|pad|>` … `<|end|>` including `<|context|>`, `<|think|>`, `</|think|>`), NFKC canonical mapping compressing `32,768 → 23,913` IDs (**`27.02%` compression**) |
-| **Packing & Sequence Isolation** | Zero-bleed 1D `cu_seqlens` packing (`doc_ids` masks applied across KDA, FA2 `varlen_attn`, KDA QKV `Conv1d`, Engram 2-gram/3-gram lookbacks, and Engram `Conv1d`) |
-| **Training Kernels** | `LigerSwiGLUMLP`, `LigerFusedLinearCrossEntropyLoss` (zero `[T, 32768]` FP32 logit materialization), native PyTorch FA2 `varlen_attn`, `torch.compile` on pure-PyTorch frontends |
+This project builds, verifies, pretrains, post-trains, and stress-tests the **joint composition** of both mechanisms from scratch under transparent, reproducible single-GPU constraints:
 
-### Layer Map (1-Indexed)
+1. **RQ1 (Iso-Token Quality & Throughput):** Does a 3:1 KDA + Engram hybrid beat a parameter-matched 16-layer dense RoPE GQA Transformer in wall-clock & iso-token validation loss?  
+   → **Yes:** **`-0.2276` nats (`-20.3%` PPL: `368.2` vs. `462.2`)** at **higher throughput (`66,788` vs. `65,120 tok/s`)** on A100-40GB (`logs/phase1_gate_report.md`).
+2. **RQ2 (Long-Context Retrieval & KV-Cache Scaling):** Does 3:1 KDA + 4-layer NoPE GQA retain exact long-range retrieval out to `16,384` tokens while cutting inference state memory?  
+   → **Yes:** **`27/27` (`100.0%`)** Needle-in-a-Haystack accuracy across `10%`, `50%`, and `90%` depths at `2K`, `8K`, and `16K`, cutting total state RAM by **`73.7%`** at `16K` (`67.68 MB` vs. `257.0 MB` vanilla 16L GQA) with flat decode throughput (`33.8 → 33.7 tok/s` on L4).
+3. **RQ3 (Memory-Constrained Post-Training):** Can a `575.90M`-total Engram hybrid undergo full-parameter 8K post-training (without LoRA) on a single 24 GB GPU?  
+   → **Yes:** Freezing the `350.04M` Engram lookup tables in BF16 (`~0.70 GB` VRAM, zero optimizer state) frees enough memory for full-parameter BF16 fine-tuning of all `225.86M` active weights at `S=8192` (`11.16–15.81 GiB` peak VRAM on NVIDIA L4).
+4. **RQ4 (Alignment Dynamics & Capability Boundaries at 3B Tokens):** Where do ORPO grounding calibration and 8K–11.5K real-world RAG synthesis succeed or break at the `226M` / `3.05B`-token scale?  
+   → Documented transparently in **Empirical Findings & Negative Results** below (including the 10:1 ORPO refusal-odds shift and the retrieval-vs-synthesis gap on live 8.2K/11.5K email drafting).
 
-```text
-L1(KDA) → L2(Engram+KDA) → L3(KDA) → L4(NoPE GQA) →
-L5(KDA) → L6(KDA)        → L7(KDA) → L8(NoPE GQA) →
-L9(Engram+KDA) → L10(KDA) → L11(KDA) → L12(NoPE GQA) →
-L13(KDA) → L14(KDA)      → L15(KDA) → L16(NoPE GQA)
+---
+
+## Architecture & Mathematical Formulation
+
+```mermaid
+flowchart TB
+    IN["Input Token IDs x_t (vocab=32,768)"] --> EMB["Tied Embedding (33.55M) -> h_0 (d=1024)"]
+    IN --> NFKC["NFKC Canonical Map (32,768 -> 23,913, -27.02%)"]
+    NFKC --> ENG2["DeepSeek Engram @ Layer 2\n8 Prime Tables (175.0M) + Gate + Conv1d(k=4)"]
+    NFKC --> ENG9["DeepSeek Engram @ Layer 9\n8 Prime Tables (175.0M) + Gate + Conv1d(k=4)"]
+
+    EMB --> B1["Layers 1–3: 3x KDA (O(1) state, H=16, D=64)\n(Engram injected pre-attn at L2)"]
+    ENG2 -.-> B1
+    B1 --> G1["Layer 4: Global NoPE GQA (4:1 GQA, QK-RMSNorm)"]
+    G1 --> B2["Layers 5–7: 3x KDA"]
+    B2 --> G2["Layer 8: Global NoPE GQA"]
+    G2 --> B3["Layers 9–11: 3x KDA\n(Engram injected pre-attn at L9)"]
+    ENG9 -.-> B3
+    B3 --> G3["Layer 12: Global NoPE GQA"]
+    G3 --> B4["Layers 13–15: 3x KDA"]
+    B4 --> G4["Layer 16: Global NoPE GQA"]
+    G4 --> OUT["RMSNorm + Tied LM Head / Liger Fused CE"]
 ```
 
-Prime table sizes (`src/config.py`):
-- **Layer 2:** `(269987, 270001, 270029, 270059, 413521, 413551, 413579, 413597)`
-- **Layer 9:** `(270071, 270097, 270121, 270143, 413629, 413653, 413681, 413689)`
+### 1. Kimi Delta Attention (12 of 16 Layers)
+
+Each KDA layer computes a fused projection $[q, k, v, f_a, \beta_{\text{raw}}, g_a] = W_{\text{in}}\,\text{RMSNorm}(h)$, applies a zero-bleed causal depthwise `Conv1d(k=4)` + SiLU to $(q, k, v)$, normalizes $q, k$ with $\ell_2$ norm, and updates an FP32 recurrent state $S_t \in \mathbb{R}^{H \times D \times D}$ ($H=16, D=64$) via per-channel diagonal decay and the delta rule (`fla.ops.kda.chunk_kda`, `safe_gate=True`, $\ell = -5.0$):
+
+$$g_t = \ell \cdot \sigma\!\left(\exp(A_{\log}) \odot (W_{f_b} f_{a,t} + b_{\Delta t})\right), \qquad \gamma_t = \exp(g_t), \qquad \beta_t = \sigma(\beta_{\text{raw},t})$$
+
+$$S_t = \text{diag}(\gamma_t)\,S_{t-1} + \beta_t\, k_t \left(v_t - k_t^\top \text{diag}(\gamma_t) S_{t-1}\right)^\top, \qquad o_t = q_t^\top S_t$$
+
+Outputs pass through sigmoid-gated RMSNorm (`FusedRMSNormGated`) before residual projection. Because $S_t$ has fixed size $16 \times 64 \times 64$ in FP32, all **12 KDA layers together consume a constant `3.4 MB` of state regardless of context length**.
+
+### 2. Global NoPE GQA (Layers 4, 8, 12, 16)
+
+Every 4th layer uses standard Grouped-Query Attention (`n_heads = 16`, `n_kv_heads = 4`, `head_dim = 64`) with **NoPE** (no RoPE; positional order is supplied by KDA recurrence), QK-RMSNorm, and FlashAttention-2 `varlen_attn`. Retaining only 4 global KV-cache layers reduces asymptotic KV memory by **4× (`75%`)** relative to a 16-layer GQA baseline.
+
+### 3. DeepSeek Engram Conditional Memory (Layers 2 & 9)
+
+Token IDs are mapped via a static Unicode NFKC + lowercase + whitespace-stripped canonical lookup table (`32,768 → 23,913` IDs, `27.02%` compression). At Layers 2 and 9 (pre-attention), sliding 2-grams and 3-grams (strictly masked across `cu_seqlens` document boundaries) are hashed via SplitMix32-style multi-head functions into **16 distinct prime-sized tables** (`8` per layer, `head_dim = 64`, `5,469,408` total rows = `350.04M` params):
+
+$$e_t = \text{Concat}_{m=1}^{8}\!\left[E_m\!\left(\text{hash}_m(\phi(x_{t-n+1:t})) \bmod P_m\right)\right] \in \mathbb{R}^{512}$$
+
+$$\alpha_t = \sigma\!\left(\frac{\langle \text{RMSNorm}(h_t),\ \text{RMSNorm}(W_K e_t) \rangle}{\sqrt{d}}\right), \qquad \tilde{v}_t = \alpha_t \odot (W_V e_t)$$
+
+$$\Delta h_t^{\text{engram}} = \tilde{v}_t + \text{SiLU}\!\left(\text{Conv1d}_{k=4}\!\left(\text{RMSNorm}(\tilde{v}_t)\right)\right)$$
+
+`Conv1d` weights are zero-initialized so step 0 enters cleanly via $\tilde{v}_t$. During pretraining, Engram tables use a dedicated optimizer group (`lr = 5 × backbone_lr = 3e-3`, `weight_decay = 0.0`, verified `0.0` delta on untouched rows).
+
+### Parameter Breakdown
+
+| Module | Exact Parameters | Share | Compute Regime |
+| :--- | :---: | :---: | :--- |
+| Tied Token Embeddings (`32,768 × 1024`) | `33,554,432` (`33.55M`) | `5.83%` | Active |
+| 12× Kimi Delta Attention Mixers | `53,846,976` (`53.85M`) | `9.35%` | Active |
+| 4× Global NoPE GQA Mixers | `10,486,272` (`10.49M`) | `1.82%` | Active |
+| 16× SwiGLU FFNs (`1024 → 2560 → 1024`) | `125,829,120` (`125.83M`) | `21.85%` | Active |
+| 2× Engram Active Projections, Norms & `Conv1d` | `2,111,488` (`2.11M`) | `0.37%` | Active |
+| Layer & Final RMSNorms | `33,792` (`0.03M`) | `0.01%` | Active |
+| **Active Backbone Subtotal** | **`225,862,080` (`225.86M`)** | **`39.22%`** | **Dense Active** |
+| 2× DeepSeek Engram Prime Tables (`5,469,408 × 64`) | `350,042,112` (`350.04M`) | `60.78%` | $O(1)$ Sparse Lookup |
+| **Total Parameters** | **`575,904,192` (`575.90M`)** | **`100.00%`** | — |
 
 ---
 
-## End-to-End Training Recipe
+## Experimental Results
 
-| Phase | Hardware | Context & Batch | Data / Objective | Key Settings & Outcome |
-| :--- | :--- | :--- | :--- | :--- |
-| **Phase 0: Arch Verification** (`tests/test_arch.py`) | A100-40GB | `2K` / `8K` / `16K` | Unit & numerical checks | Exact param counts (`225.86M / 575.90M`), `0.0` cross-doc `cu_seqlens` logit/grad bleed at non-chunk boundary `split_pt=389`, BF16 fwd+bwd+Fused AdamW pass, `wd=0.0` untouched-row Engram check (`0.0` delta) |
-| **Phase 1: Matched Baseline Gate** (`src/run_phase1_smoke.py`) | A100-40GB | `2K` (`524,288` tok/step) + `8K`/`16K` probes | 15-min matched FineWeb-Edu/Cosmopedia/Math/Code run (`57.1M` tok) | KDA+Engram beats matched 16L Vanilla GQA by **`-0.2276` nats** (`5.9085` vs `6.1361`) at higher throughput (`66,788` vs `65,120` tok/s); exact step resume continuity verified |
-| **Phase 2: Pretraining** (`src/run_phase2_pretrain.py`) | A100-40GB (`15h`) | `2K → 8K → 16K`, constant `524,288` tok/step | **3.053B tokens** at `latest.pt` (**3.089B** at step `5,891`):<br>• **2A (10h, 2K):** FineWeb-Edu 65%, Cosmopedia-v2 25%, FineMath-4plus 5%, CodeSearchNet Python 5%<br>• **2B (3.5h, 8K):** 60% long docs (PG-19, Long Wiki, Long FineWeb) + 40% refresh<br>• **2C (1.5h, 16K):** 60% long docs + 25% multi-chunk HotpotQA/SQuAD v2 + 15% refresh | WSD stable schedule (`warmup=120`, `backbone_lr=6e-4`, `wd=0.1`; `engram_lr=3e-3` (`5×`), `wd=0.0`, Fused AdamW `betas=(0.9, 0.95)`, `grad_clip=1.0`, selective ckpt at `8K`/`16K`). **Stage 2A held-out `val_loss = 2.6732` (`ppl = 14.49`)** |
-| **Phase 3A: WSD Cosine Decay** (`src/posttrain.py`) | L4-24GB | `8K` (`262,144` tok/step) | **`89.9M` tokens**: Cosmopedia-v2 30%, FineWeb-Edu 25%, HotpotQA 20%, SQuAD v2 10%, Long Wiki 10%, FineMath 5% | **Frozen-Engram Full-FT:** all `350.04M` Engram tables frozen in BF16 (`~0.70 GB` VRAM, 0 opt state); full-parameter FT on all `225.86M` active params. `lr: 6e-4 → 0`, `wd=0.1`. **8K `val_loss 2.8602 → 2.7814` (`ppl 17.47 → 16.14`)** |
-| **Phase 3B: Chat + Short-CoT RAG SFT** (`ckpt_3b_sft.pt`) | L4-24GB | `8K` (`65,536` tok/step) | `50K` examples × `2` epochs (**`95.1M` tokens**): 40% multi-turn chat (`smol-smoltalk`), 45% grounded 1–8 chunk `<|think|>` RAG (`SQuAD v2` + `HotpotQA`), 15% unanswerable refusal | Frozen-Engram Full-FT (`lr=8e-5`, `wd=0.05`, cosine decay); loss masked strictly to assistant turns (`<|think|> ... </|think|> answer <|end|> <|eos|>`) |
-| **Phase 3C v2: Hard-Negative + Chat ORPO** (`ckpt_3c_orpo.pt`) | L4-24GB | `4K` (`16` pairs/step) | `2,048` preference pairs: 35% hard positive-RAG, 35% hard unanswerable-RAG, 30% held-out `smol-smoltalk` chat | Frozen-Engram Full-FT (`lr=5e-6`, `wd=0.01`, `orpo_lambda=0.25`); exact token-averaged log-odds via `LigerFusedLinearCrossEntropyLoss` |
+### 1. Controlled Iso-Token Baseline Gate (Phase 1, A100-SXM4-40GB)
 
----
-
-## Verified Evaluation Results
-
-All numbers below are taken directly from [`logs/phase1_gate_report.md`](logs/phase1_gate_report.md), [`eval/report.md`](eval/report.md), and [`eval/eval_results.json`](eval/eval_results.json).
-
-### 1. Phase 1 Matched Baseline Gate (A100-SXM4-40GB)
+Head-to-head 15-minute run (`109` steps, `57.1M` tokens, identical `524,288` tok/step packed stream, `logs/phase1_gate_report.md`):
 
 | Metric | Vanilla 16L GQA (RoPE) | KDA (3:1) + Engram (`2K`) | KDA+Engram (`8K`) | KDA+Engram (`16K`) |
 | :--- | :---: | :---: | :---: | :---: |
 | Active / Total Params | `226.53M / 226.53M` | `225.86M / 575.90M` | `225.86M / 575.90M` | `225.86M / 575.90M` |
-| Peak VRAM (GiB / 39.5 GiB) | `16.58 GiB` | `26.08 GiB` | `31.74 GiB` | `31.74 GiB` |
-| Steady Throughput (tok/s) | `65,120` | **`66,788`** | **`61,028`** | **`56,697`** |
-| Steps / Tokens (15 min) | `109` (`57.1M`) | `109` (`57.1M`) | `3` (probe) | `3` (probe) |
-| Final Val Loss (15 min) | `6.1361` (`ppl 462.2`) | **`5.9085` (`ppl 368.2`)** | N/A | N/A |
-| Resume Continuity | N/A | `step_exact=True`, loss `6.05077 → 6.02072` (`Δ=0.0301`) | N/A | N/A |
+| Peak VRAM (`GiB / 39.5`) | `16.58 GiB` | `26.08 GiB` | `31.74 GiB` | `31.74 GiB` |
+| Steady Throughput (`tok/s`) | `65,120` | **`66,788`** (`+2.6%`) | **`61,028`** | **`56,697`** |
+| Held-Out Val Loss (15 min) | `6.1361` (`ppl 462.2`) | **`5.9085` (`ppl 368.2`)** | — | — |
+| Delta vs. Dense Baseline | — | **`-0.2276` nats (`-20.3%` PPL)** | — | — |
+| Exact Resume Verification | — | `step_exact=True` (`6.0508 → 6.0207`) | — | — |
 
-### 2. Phase 4 Long-Context Perplexity, NIAH & Memory Footprint (NVIDIA L4, `ckpt_3c_orpo`)
+### 2. Long-Context Perplexity, NIAH & KV-Cache Scaling (Phase 4, NVIDIA L4)
 
-Cached recurrent + KV decode equivalence vs. full forward pass: max abs logit diff = **`0.0625`** (BF16).
+Exact cached recurrent + KV decode verified against full parallel forward pass: **`max_abs_logit_diff = 0.0625`** in BF16 (`eval/report.md`, `eval/eval_results.json`):
 
-| Context | Held-Out Loss | Perplexity | Eval Tokens | NIAH (10% / 50% / 90%) | Prefill (ms) | Decode (tok/s) | KDA State (MB) | 4L GQA KV (MB) | Total Hybrid State (MB) | Vanilla 16L GQA KV (MB) | State RAM Saved |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `2048` | `2.9181` | **`18.51`** | `32,768` | `3/3` · `3/3` · `3/3` (**100%**) | `51.44` | **`33.8`** | `3.4` | `8.25` | **`11.68`** | `33.0` | `64.6%` |
-| `8192` | `3.0848` | **`21.86`** | `65,536` | `3/3` · `3/3` · `3/3` (**100%**) | `247.21` | **`33.8`** | `3.4` | `32.25` | **`35.68`** | `129.0` | `72.3%` |
-| `16384` | `3.2201` | **`25.03`** | `65,536` | `3/3` · `3/3` · `3/3` (**100%**) | `533.82` | **`33.7`** | `3.4` | `64.25` | **`67.68`** | `257.0` | **`73.7%`** |
+| Context ($L$) | Held-Out Loss / PPL | NIAH (`10%` / `50%` / `90%`) | Prefill (ms) | Decode (`tok/s`) | KDA State (MB) | 4L GQA KV (MB) | Total Hybrid State (MB) | Vanilla 16L GQA KV (MB) | State RAM Saved |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`2,048`** | `2.9181` / **`18.51`** | `3/3 · 3/3 · 3/3` (**100%**) | `51.44` | **`33.8`** | `3.4` | `8.25` | **`11.68`** | `33.0` | **64.6%** |
+| **`8,192`** | `3.0848` / **`21.86`** | `3/3 · 3/3 · 3/3` (**100%**) | `247.21` | **`33.8`** | `3.4` | `32.25` | **`35.68`** | `129.0` | **72.3%** |
+| **`16,384`** | `3.2201` / **`25.03`** | `3/3 · 3/3 · 3/3` (**100%**) | `533.82` | **`33.7`** | `3.4` | `64.25` | **`67.68`** | `257.0` | **73.7%** |
 
-Overall NIAH score: **`27/27` (`100.0%`)** across `2K`, `8K`, and `16K`.
+**Key Systems Result:** Total NIAH is **`27/27` (`100.0%`)** up to `16,384` tokens, decode throughput stays **flat (`33.8 → 33.7 tok/s`)** across an 8× context increase, and KDA state stays strictly constant at **`3.4 MB`**.
 
-### 3. RAG Faithfulness & Refusal Tradeoff (`ckpt_3b_sft` vs. `ckpt_3c_orpo`)
+### 3. On-Device Edge Inference Scaling (Apple M2, 16 GB Unified RAM, FP16)
 
-Evaluated on the exact same 75-prompt adversarial multi-chunk SQuAD v2 validation benchmark (`50` answerable + `25` unanswerable, 3–6 chunks per prompt):
+Measured live using standalone `src/inference.py` (PyTorch 2.16.0 MPS, zero CUDA/Triton deps, `~1.15 GB` weights, `1.52s` load time; full transcripts in [`eval/mac_test_transcript.md`](eval/mac_test_transcript.md)):
 
-| Checkpoint | Factual Grounding (`50` Answerable) | Unanswerable Refusal (`25` Unanswerable) | False-Answer Hallucination | Combined Accuracy (`75` Total) | Avg `<|think|>` Length |
+| Prompt Length | Workload | Checkpoint | Prefill | Decode Speed | Hybrid State RAM (`KDA + 4L KV`) |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| `182` tok | 3-Chunk Grounded Short-CoT RAG | `ckpt_3b_sft` | `1.15s` | **`49.6 tok/s`** | `4.25 MB` |
+| `236` tok | Retrieve-Then-Draft Client Email | `ckpt_3b_sft` | `0.23s` | **`51.2 tok/s`** | `5.00 MB` |
+| `2,048` tok | 2K NIAH (`Passkey HIT=True`) | `ckpt_3b_sft` / `3c` | `3.19s` | **`68.1 / 71.6 tok/s`** | `11.28 MB` (`3.21 + 8.07`) |
+| `8,186` tok | 8.2K Enterprise Dossier Prefill + Gen | `ckpt_3b_sft` | `13.60s` | **`43.8 tok/s`** | `36.06 MB` (`3.21 + 32.84`) |
+| `11,548` tok | 11.5K 10-Doc Dossier Prefill + Gen | `ckpt_3b_sft` | `19.18s` | **`37.4 tok/s`** | `48.87 MB` (`3.21 + 45.64`) |
+
+### 4. Adversarial 75-Prompt RAG Faithfulness & Refusal Study (`ckpt_3b_sft` vs. `ckpt_3c_orpo`)
+
+Evaluated identically on held-out multi-chunk SQuAD v2 (`50` answerable + `25` unanswerable, 3–6 chunks/prompt):
+
+| Checkpoint | Factual Grounding (`50` Ans.) | Unanswerable Refusal (`25` Unans.) | False-Answer Hallucination | Combined Acc (`75`) | Avg `<|think|>` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`ckpt_3b_sft`** (Stage 3B Full-FT SFT) | **`28.0%`** (`14/50`) | `40.0%` (`10/25`) | `60.0%` | `32.0%` (`24/75`) | `78.2` tok |
-| **`ckpt_3c_orpo`** (Stage 3C Hard-Neg ORPO) | `6.0%` (`3/50`) | **`84.0%`** (`21/25`) | **`16.0%`** | `32.0%` (`24/75`) | `42.3` tok |
-
-#### Honest Limitations & Operating-Point Guidance
-
-- **Choose the checkpoint for your operating point:** Both checkpoints reach identical `32.0%` combined accuracy on the 75-prompt adversarial benchmark, sitting at opposite ends of the precision/recall frontier:
-  - **`ckpt_3b_sft.pt` (`1.60 GB`)** is the stronger default for **answerable extractive RAG and verbatim quoting** (`28.0%` exact grounding with `78.2`-token `<|think|>` traces), at the cost of a `60.0%` false-answer rate on unanswerable prompts.
-  - **`ckpt_3c_orpo.pt` (`1.60 GB`)** cuts false-answer hallucinations to **`16.0%`** (`84.0%` unanswerable refusal accuracy, `27/27` NIAH up to `16K`), but became over-conservative on answerable questions (`6.0%` grounding).
-- **Root cause of Stage 3C over-refusal:** Stage 3C contained a **10:1 refusal odds imbalance** (`716` refusal-chosen pairs vs. `71` false-refusal-rejected pairs), biasing the policy toward refusing ambiguous multi-chunk prompts.
-- **Small-scale chat ceiling:** At `225.86M` active parameters and `3.05B` pretraining tokens, open-ended conceptual chat can still repeat phrases or drift factually (see qualitative samples in [`eval/report.md`](eval/report.md)). In-context extraction and needle retrieval are substantially more reliable than parametric recall.
-- **Next step:** A 1:1 refusal-balanced ORPO pass (`256` refusal-chosen vs. `256` false-refusal-rejected + `256` same-passage span negatives) is the clearest path to combining `ckpt_3b_sft`'s extractive recall with `ckpt_3c_orpo`'s low hallucination rate.
+| **`ckpt_3b_sft`** (Full-FT SFT — Default) | **`28.0%`** (`14/50`) | `40.0%` (`10/25`) | `60.0%` | `32.0%` (`24/75`) | `78.2` tok |
+| **`ckpt_3c_orpo`** (Hard-Neg ORPO) | `6.0%` (`3/50`) | **`84.0%`** (`21/25`) | **`16.0%`** | `32.0%` (`24/75`) | `42.3` tok |
 
 ---
 
-## Quickstart: Local Inference (Apple Silicon MPS / CUDA / CPU)
+## Training Trajectory & Compute Budget
 
-`src/inference.py` is completely standalone (zero CUDA, Triton, or FlashAttention dependencies) and implements exact $O(1)$-state KDA decoding (`FP16` weights + `FP32` recurrent state on MPS, `~1.15 GB` unified RAM), 4-layer NoPE GQA KV cache, and Layer 2/9 Engram N-gram hashing.
+| Stage | GPU & Time | Context (`S`) | Tokens | LR Schedule | Key Metric / Artifact |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Phase 0 (`test_arch.py`)** | A100-40GB | `2K / 8K / 16K` | Unit tests | — | `0.0` `cu_seqlens` bleed, `0.0` untouched Engram `wd=0` delta |
+| **Phase 2A (Pretrain)** | A100-40GB (`10.01h`) | `2,048` | `2.143B` | WSD `6e-4` (`3e-3` Engram) | Best held-out **`val_loss = 2.6732` (`ppl = 14.49`)** → `ckpt_10h.pt` |
+| **Phase 2B (Long Ctx)** | A100-40GB (`3.51h`) | `8,192` | `+681M` (`2.824B`) | Stable `6e-4` | ≥60% long docs (PG-19, Long Wiki, Long FineWeb) |
+| **Phase 2C (16K + RAG)** | A100-40GB (`1.51h`) | `16,384` | `+265M` (`3.089B`) | Stable `6e-4` | Long docs + multi-chunk HotpotQA/SQuAD v2 (`latest.pt` @ `3.053B`) |
+| **Phase 3A (WSD Decay)** | L4-24GB (`~2.0h`) | `8,192` | `89.9M` | Cosine `6e-4 → 0` | **Frozen-Engram Full-FT** (`15.81 GiB`); 8K `val_ppl 17.47 → 16.14` |
+| **Phase 3B (SFT)** | L4-24GB (`2.93h`) | `8,192` | `95.1M` (`50K × 2 ep`) | Cosine `8e-5 → 0` | Assistant loss `2.31 → 0.80–1.08` (`11.16 GiB`) → **`ckpt_3b_sft.pt`** |
+| **Phase 3C v2 (ORPO)** | L4-24GB (`0.25h`) | `4,096` | `3.27M` (`2,048` pairs) | Cosine `5e-6 → 0` | Active ORPO term `0.47 → 0.16`, win `25% → 75–94%` → **`ckpt_3c_orpo.pt`** |
 
-### 1. Install Dependencies
+---
+
+## Empirical Findings, Ablations & Honest Negative Results
+
+We document both wins and failure modes observed during development:
+
+1. **Tokenizer Pre-Tokenization Pathology (`-3.35` nats swing):** Our initial 32K BPE lacked a word-boundary regex, causing cross-space multi-word merges (`H_uni = 9.32`) and stalling Phase 1 loss at `9.26`. Switching to a Llama-3/Qwen2.5 regex + single-digit split dropped `H_uni → 7.47` and 15-min val loss `9.26 → 5.91`.
+2. **D2H Synchronization & Zero-Init Engram Conv1d:** Eliminating 96 per-step CUDA D2H syncs (`loss.item()` inside grad-accum and unsized `repeat_interleave`) raised A100 throughput from `55.8K → 66.8K tok/s`; zero-initializing `engram.conv_weight` prevented step-0 residual noise amplification.
+3. **ORPO Failure Modes in Post-SFT Alignment (v1 vs. v2):**
+   - *v1 Collapse:* Using a shorter `<|think|>` template than Stage 3B spiked Step-1 SFT NLL to `3.24`, and `lr = 3e-5` memorized the narrow boilerplate down to `sft = 0.08` in 30 steps (collapsing the ORPO penalty `loss - sft` to `0.0001`). We halted v1 before overwriting `ckpt_3b_sft.pt`.
+   - *v2 Refusal-Odds Imbalance:* Matching Stage 3B templates, introducing adversarial in-context distractors, mixing 30% held-out `smol-smoltalk` chat pairs, and dropping LR to `5e-6` kept ORPO gradients genuinely active (`0.47 → 0.16`, win `25% → 75–94%`). However, because refusals were *chosen* `716` times vs. *rejected* only `71` times (`10:1` ratio), the policy became overly conservative (`84%` refusal, `6%` answerable grounding). A strictly **1:1 refusal-balanced ORPO** pass is the clean fix.
+4. **Retrieval vs. Long-Context Synthesis Gap at 226M / 3.05B Tokens:** Although the architecture achieves **`100%` NIAH retrieval at 16K** and runs `11.5K`-token prefills cleanly on an M2 MacBook (`48.9 MB` state), live stress tests ([`eval/mac_test_transcript.md`](eval/mac_test_transcript.md)) show that **single-shot 8.2K–11.5K multi-constraint email composition** still breaks down into repetition/hallucination loops, whereas **retrieve-then-draft RAG** (`236` tok top chunk → email at `51.2 tok/s`) extracts key dates/names cleanly. Bridging exact retrieval to long-context synthesis requires scaling pretraining tokens (`30B–100B+`) and adding 4K–8K long-context synthesis SFT data.
+
+---
+
+## Quickstart: Run Locally (Apple Silicon MPS / CUDA / CPU)
+
+`src/inference.py` is standalone and requires **no CUDA, Triton, or FlashAttention** (`pip install torch safetensors tokenizers numpy huggingface_hub`):
 
 ```bash
 git clone https://github.com/Rajat25022005/kda-engram-220m.git
 cd kda-engram-220m
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+
+# Download BF16 safetensors weights from Hugging Face (~1.15 GB default)
+hf download rajat5039/kda-engram-220m model.safetensors --local-dir checkpoints
+
+# Run the 4-part live demo (Grounded RAG, Refusal, Multi-Turn Chat, 2K NIAH)
+python src/inference.py --ckpt checkpoints/model.safetensors --demo
+
+# Interactive chat & RAG CLI (/rag <passage>, /clear, /quit)
+python src/inference.py --ckpt checkpoints/model.safetensors --interactive
 ```
 
-### 2. Download Weights from Hugging Face
-
-Download `ckpt_3b_sft.pt` (recommended default for extractive RAG & chat) or `ckpt_3c_orpo.pt` (strict refusal / low hallucination) from [`rajat5039/kda-engram-220m`](https://huggingface.co/rajat5039/kda-engram-220m):
+### Reproducing Training & Evaluation (A100 / L4)
 
 ```bash
-hf download rajat5039/kda-engram-220m --local-dir checkpoints
-```
-
-> `src/inference.py` loads both `.pt` and `.safetensors` checkpoints directly and uses the bundled `tokenizer/tokenizer.json` and `tokenizer/canonical_map.npy` included in this repository.
-
-### 3. Run the Live Demo or Interactive CLI
-
-```bash
-# 4-part live showcase: Grounded Short-CoT RAG, Unanswerable Refusal, Multi-Turn Chat, and 2K NIAH
-python src/inference.py --ckpt checkpoints/ckpt_3b_sft.pt --demo
-
-# Interactive multi-turn chat & RAG CLI (commands: /rag <chunk>, /clear, /quit)
-python src/inference.py --ckpt checkpoints/ckpt_3b_sft.pt --interactive
-
-# Single-turn prompt with explicit device selection (auto | mps | cuda | cpu)
-python src/inference.py --ckpt checkpoints/ckpt_3b_sft.pt --device auto --prompt "Summarize how linear attention reduces KV-cache memory."
-```
-
-### Verified Apple Silicon (M2 MPS) Local Inference (`ckpt_3b_sft.pt`)
-
-Measured live on **Apple M2** (16 GB unified RAM, macOS 15.7.9, PyTorch 2.16.0 MPS, FP16 weights + FP32 KDA recurrent state):
-
-| Metric | Measured (`ckpt_3b_sft.pt` on M2 MPS) |
-| :--- | :--- |
-| **Checkpoint Load Time** | `1.52s` |
-| **Decode Speed Range** | **`47.1–68.1 tok/s`** |
-| **Grounded Multi-Chunk RAG** | `49.6 tok/s` |
-| **Multi-Turn Chat** | `47.1–47.3 tok/s` |
-| **2,048-Token NIAH** | **`68.1 tok/s`** (`Passkey HIT=True`, `3.21 MB` KDA + `8.07 MB` 4L GQA KV state) |
-
----
-
-## Reproducing Training & Evaluation (NVIDIA A100 / L4)
-
-Training, post-training, architecture tests, and Phase 4 evaluation require a Linux CUDA environment with `flash-linear-attention`, `liger-kernel`, and `datasets`:
-
-```bash
-pip install -r requirements.txt
 pip install "flash-linear-attention>=0.6.2" "liger-kernel>=0.5.0" "datasets>=3.0.0"
-```
-
-Set `DRIVE_ROOT` to your local workspace directory (defaults to `/content/drive/MyDrive/kda_engram_220m` for Colab Drive persistence):
-
-```bash
 export DRIVE_ROOT="$PWD"
 
-# Phase 0: Verify param counts, 0.0 cu_seqlens bleed, BF16 2K/8K/16K steps, Engram wd=0.0
-python tests/test_arch.py
-
-# Phase 1: 30-min matched Vanilla 16L GQA vs. KDA+Engram gate + 8K/16K probes (A100-40GB)
-python src/run_phase1_smoke.py
-
-# Phase 2: Resumable 15-hour A100 pretraining (Stage 2A 2K -> 2B 8K -> 2C 16K)
-python src/run_phase2_pretrain.py
-
-# Phase 3 + Phase 4: Frozen-Engram Full-FT Decay (3A), SFT (3B), ORPO (3C) + Full Eval (L4-24GB)
-python src/run_phase3_posttrain.py
-
-# Standalone Phase 4 evaluation on any checkpoint tag inside $DRIVE_ROOT/checkpoints/
-python src/eval.py --drive-root "$DRIVE_ROOT" --ckpt ckpt_3b_sft
+python tests/test_arch.py            # Phase 0: architecture & 0.0 cu_seqlens bleed checks
+python src/run_phase1_smoke.py       # Phase 1: matched Vanilla GQA vs KDA+Engram gate
+python src/run_phase2_pretrain.py    # Phase 2: 15h A100 2K -> 8K -> 16K pretraining
+python src/run_phase3_posttrain.py   # Phase 3 (3A/3B/3C) + Phase 4 eval on L4-24GB
 ```
 
 ---
@@ -193,33 +211,37 @@ python src/eval.py --drive-root "$DRIVE_ROOT" --ckpt ckpt_3b_sft
 ```text
 kda-engram-220m/
 ├── src/
-│   ├── config.py                # ModelConfig, 16 Engram primes, matched Vanilla GQA baseline config
-│   ├── engram.py                # DeepSeek Engram N-gram hash memory + zero-bleed varlen Conv1d
+│   ├── config.py                # ModelConfig, 16 Engram primes, matched Vanilla GQA baseline
+│   ├── engram.py                # DeepSeek Engram N-gram memory + zero-bleed varlen Conv1d
 │   ├── model.py                 # KDAEngramLM, FusedKDALayer, GlobalGQAAttention, optimizer groups
-│   ├── data.py                  # Streaming 1D cu_seqlens-packed dataloader (Stages 2A / 2B / 2C)
-│   ├── train.py                 # Resumable A100/L4 BF16 pretraining & WSD scheduler CLI
-│   ├── posttrain.py             # Frozen-Engram Full-FT Stage 3A Decay, 3B SFT, and 3C ORPO
+│   ├── data.py                  # Streaming 1D cu_seqlens-packed dataloader (2K / 8K / 16K)
+│   ├── train.py                 # Resumable A100/L4 BF16 pretraining & WSD scheduler
+│   ├── posttrain.py             # Frozen-Engram Full-FT Stage 3A Decay, 3B SFT, 3C ORPO
 │   ├── eval.py                  # Phase 4 2K/8K/16K PPL, NIAH, 75-prompt RAG & speed/RAM harness
-│   ├── inference.py             # Standalone Apple Silicon MPS / CUDA / CPU inference & chat CLI
-│   ├── run_phase1_smoke.py      # Phase 1 matched Vanilla GQA baseline gate orchestrator
-│   ├── run_phase2_pretrain.py   # Phase 2 resumable 15-hour 2K -> 8K -> 16K orchestrator
-│   ├── run_phase3_posttrain.py  # Phase 3 (3A/3B/3C) + Phase 4 L4 orchestrator
-│   ├── test_pretrained.py       # Pretrained base-model completion & Turing/Ampere verification
-│   ├── live_dashboard.py        # Phase 2 live A100 training telemetry dashboard
-│   └── live_dashboard_phase3.py # Phase 3 & 4 live L4 post-training dashboard
-├── tests/
-│   └── test_arch.py             # Phase 0 architecture, isolation & Engram wd=0.0 test suite
-├── tokenizer/
-│   ├── tokenizer.json           # Locked 32,768 custom BPE tokenizer
-│   ├── canonical_map.npy        # NFKC canonical lookup map (27.02% compression, 23,913 IDs)
-│   └── tokenizer_meta.json      # Special token IDs, entropy & compression metadata
+│   ├── inference.py             # Standalone Apple MPS / CUDA / CPU inference & interactive CLI
+│   ├── run_phase{1,2,3}_*.py    # End-to-end resumable stage orchestrators
+│   └── live_dashboard*.py       # Real-time training telemetry dashboards
+├── tests/test_arch.py           # Phase 0 architecture, isolation & Engram wd=0.0 unit tests
+├── tokenizer/                   # Custom 32K BPE tokenizer + NFKC canonical_map.npy
 ├── eval/
-│   ├── report.md                # Full Phase 4 evaluation report + 3B vs 3C comparison
-│   └── eval_results.json        # Machine-readable Phase 4 metrics & qualitative samples
-├── logs/
-│   └── phase1_gate_report.md    # Phase 1 matched Vanilla 16L GQA vs KDA+Engram gate table
-├── requirements.txt
-└── LICENSE
+│   ├── full_run_report.md       # Complete Phase 0–4 + Apple M2 technical run report
+│   ├── report.md                # Phase 4 evaluation report & 3B vs 3C comparison
+│   ├── eval_results.json        # Machine-readable Phase 4 metrics
+│   └── mac_test_transcript.md   # Unedited Apple M2 prompt/reply transcripts (2K–11.5K)
+└── logs/phase1_gate_report.md   # Phase 1 iso-token Vanilla GQA vs KDA+Engram gate table
+```
+
+## Citation
+
+If you build on this architecture implementation, evaluation harness, or empirical findings:
+
+```bibtex
+@misc{malik2026kdaengram220m,
+  title  = {kda-engram-220m: Empirical Study of 3:1 Kimi Delta Attention and DeepSeek Engram Conditional Memory under Single-GPU Budgets},
+  author = {Malik, Rajat},
+  year   = {2026},
+  url    = {https://github.com/Rajat25022005/kda-engram-220m}
+}
 ```
 
 ## License
