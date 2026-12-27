@@ -1,0 +1,20 @@
+{
+  "vocab_size": 32768,
+  "pre_tokenizer": "Llama3/Qwen2.5 regex + ByteLevel(use_regex=False)",
+  "special_tokens": {
+    "<|pad|>": 0,
+    "<|bos|>": 1,
+    "<|eos|>": 2,
+    "<|system|>": 3,
+    "<|user|>": 4,
+    "<|assistant|>": 5,
+    "<|context|>": 6,
+    "<|think|>": 7,
+    "</|think|>": 8,
+    "<|end|>": 9
+  },
+  "num_unique_canonical_ids": 23913,
+  "canonical_compression_pct": 27.02,
+  "heldout_unigram_entropy": 7.4719,
+  "trained_sec": 24.3
+}

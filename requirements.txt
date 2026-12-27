@@ -1,0 +1,13 @@
+# Core cross-platform inference (Apple Silicon MPS / CUDA / CPU)
+torch>=2.5.0
+numpy>=1.26.0
+tokenizers>=0.20.0
+safetensors>=0.4.5
+huggingface-hub>=0.26.0
+
+# Training & Evaluation (NVIDIA A100 / L4 CUDA environments)
+# Install separately on Linux CUDA before running src/train.py, src/posttrain.py, src/eval.py, or tests/test_arch.py:
+# flash-linear-attention>=0.6.2
+# liger-kernel>=0.5.0
+# datasets>=3.0.0
+# wandb>=0.18.0

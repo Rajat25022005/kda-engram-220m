@@ -1,0 +1,32 @@
+# Environments & secrets
+.venv/
+venv/
+.env
+.env.*
+
+# Model weights, checkpoints & release exports (hosted on Hugging Face)
+checkpoints/
+hf_release/
+export/
+*.pt
+*.pth
+*.safetensors
+*.bin
+
+# Legacy TPU scratch/artifacts & local caches
+tpu_8k/
+data_cache/
+wandb/
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.DS_Store
+
+# Raw runtime logs (tracked markdown gate reports remain included)
+*.log
